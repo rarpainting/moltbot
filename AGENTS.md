@@ -2,6 +2,69 @@
 - Repo: https://github.com/openclaw/openclaw
 - GitHub issues/comments/PR comments: use literal multiline strings or `-F - <<'EOF'` (or $'...') for real newlines; never embed "\\n".
 
+## Architecture Overview
+
+Moltbot is a **multi-channel AI chat gateway** that bridges messaging platforms (WhatsApp, Telegram, Discord, Slack, Signal, etc.) with AI agents (Claude, GPT, local LLMs).
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                           Moltbot Architecture                              │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│  ┌───────────────────────────────────────────────────────────────────────┐  │
+│  │                    CLI Entry (moltbot.mjs → src/cli/)                 │  │
+│  │  gateway | agent | config | channels | message | nodes | cron | ...   │  │
+│  └───────────────────────────────────────────────────────────────────────┘  │
+│                                     │                                       │
+│                                     ▼                                       │
+│  ┌───────────────────────────────────────────────────────────────────────┐  │
+│  │                   Gateway Server (src/gateway/)                       │  │
+│  │  WebSocket + HTTP (Hono) │ Channel Manager │ Plugin Loader │ Cron     │  │
+│  └───────────────────────────────────────────────────────────────────────┘  │
+│                                     │                                       │
+│       ┌─────────────────────────────┼─────────────────────────────┐         │
+│       ▼                             ▼                             ▼         │
+│  ┌──────────┐              ┌────────────────┐             ┌────────────┐    │
+│  │ Channels │              │ Agents (Pi)    │             │ Extensions │    │
+│  │ Adapters │              │ LLM Providers  │             │ Plugins    │    │
+│  └──────────┘              └────────────────┘             └────────────┘    │
+│       │                             │                             │         │
+│       ▼                             ▼                             ▼         │
+│  ┌───────────────────────────────────────────────────────────────────────┐  │
+│  │ Built-in Channels (src/): telegram, discord, slack, signal, imessage,│  │
+│  │ web (WhatsApp via Baileys), line                                      │  │
+│  ├───────────────────────────────────────────────────────────────────────┤  │
+│  │ Extension Channels (extensions/): msteams, matrix, googlechat,        │  │
+│  │ bluebubbles, voice-call, nostr, twitch, mattermost, zalo, tlon, ...   │  │
+│  └───────────────────────────────────────────────────────────────────────┘  │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Core Concepts
+
+| Concept | Description |
+|---------|-------------|
+| **Gateway** | Central WebSocket/HTTP server managing all channel connections, message routing, and plugin lifecycle (`src/gateway/server.impl.ts`) |
+| **Channel Plugin** | Adapter implementing `ChannelPlugin` interface for each messaging platform (`src/channels/plugins/types.plugin.ts`) |
+| **Agent** | AI conversation handler using Pi Agent core (`src/agents/`); supports multiple LLM backends |
+| **Node** | Connected client device (macOS app, iOS, Android, web UI) communicating via WebSocket |
+| **Extension** | Standalone plugin package under `extensions/` loaded at runtime via jiti |
+
+### Message Flow
+
+```
+Inbound:  Channel Poll → Normalize → Allowlist Check → Route → Queue → Agent → Reply
+Outbound: Agent Response → Format (Markdown) → Chunk → Channel Outbound Adapter → Send
+```
+
+### Key Interfaces
+
+- `ChannelPlugin<T>`: Main plugin contract with adapters for config, setup, pairing, security, messaging, actions, etc.
+- `ChannelGatewayAdapter`: Registers channel-specific WebSocket/HTTP methods on the gateway
+- `ChannelOutboundAdapter`: Handles sending messages to the channel
+- `ChannelConfigAdapter`: Reads channel-specific configuration
+
 ## Project Structure & Module Organization
 - Source code: `src/` (CLI wiring in `src/cli`, commands in `src/commands`, web provider in `src/provider-web.ts`, infra in `src/infra`, media pipeline in `src/media`).
 - Tests: colocated `*.test.ts`.
@@ -102,6 +165,23 @@
 - Environment variables: see `~/.profile`.
 - Never commit or publish real phone numbers, videos, or live configuration values. Use obviously fake placeholders in docs, tests, and examples.
  - Release flow: always read `docs/reference/RELEASING.md` and `docs/platforms/mac/release.md` before any release work; do not ask routine questions once those docs answer them.
+
+## Key Dependencies
+
+| Package | Purpose |
+|---------|---------|
+| `@whiskeysockets/baileys` | WhatsApp Web protocol (multi-device) |
+| `grammy` | Telegram Bot API framework |
+| `@buape/carbon` | Discord bot framework |
+| `@slack/bolt` | Slack App framework |
+| `@line/bot-sdk` | LINE Messaging API |
+| `@mariozechner/pi-*` | Pi Agent AI core (agent, tui, coding) |
+| `hono` | HTTP framework for gateway API |
+| `ws` | WebSocket server for node connections |
+| `playwright-core` | Browser automation for web scraping tools |
+| `sharp` | Image processing and thumbnails |
+| `@sinclair/typebox` | JSON Schema / TypeBox for tool schemas |
+| `zod` | Runtime validation for configs |
 
 ## Troubleshooting
 - Rebrand/migration issues or legacy config/service warnings: run `openclaw doctor` (see `docs/gateway/doctor.md`).
