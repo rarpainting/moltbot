@@ -12,8 +12,30 @@ type InlineModelEntry = ModelDefinitionConfig & { provider: string; baseUrl?: st
 type InlineProviderConfig = {
   baseUrl?: string;
   api?: ModelDefinitionConfig["api"];
+  headers?: Record<string, string>;
+  authHeader?: boolean;
   models?: ModelDefinitionConfig[];
 };
+
+/**
+ * Build effective headers for a model, merging provider-level headers and
+ * handling `authHeader: false` (suppresses the SDK's automatic
+ * `Authorization: Bearer` header by setting it to empty string).
+ */
+function buildEffectiveHeaders(
+  providerHeaders?: Record<string, string>,
+  modelHeaders?: Record<string, string>,
+  authHeader?: boolean,
+): Record<string, string> | undefined {
+  const merged: Record<string, string> = {
+    ...providerHeaders,
+    ...modelHeaders,
+  };
+  if (authHeader === false) {
+    merged["Authorization"] = "";
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
 
 export function buildInlineProviderModels(
   providers: Record<string, InlineProviderConfig>,
@@ -21,12 +43,16 @@ export function buildInlineProviderModels(
   return Object.entries(providers).flatMap(([providerId, entry]) => {
     const trimmed = providerId.trim();
     if (!trimmed) return [];
-    return (entry?.models ?? []).map((model) => ({
-      ...model,
-      provider: trimmed,
-      baseUrl: entry?.baseUrl,
-      api: model.api ?? entry?.api,
-    }));
+    return (entry?.models ?? []).map((model) => {
+      const headers = buildEffectiveHeaders(entry?.headers, model.headers, entry?.authHeader);
+      return {
+        ...model,
+        provider: trimmed,
+        baseUrl: entry?.baseUrl,
+        api: model.api ?? entry?.api,
+        ...(headers ? { headers } : {}),
+      };
+    });
   });
 }
 
@@ -59,9 +85,9 @@ export function resolveModel(
   const resolvedAgentDir = agentDir ?? resolveOpenClawAgentDir();
   const authStorage = discoverAuthStorage(resolvedAgentDir);
   const modelRegistry = discoverModels(authStorage, resolvedAgentDir);
+  const providers = cfg?.models?.providers ?? {};
   const model = modelRegistry.find(provider, modelId) as Model<Api> | null;
   if (!model) {
-    const providers = cfg?.models?.providers ?? {};
     const inlineModels = buildInlineProviderModels(providers);
     const normalizedProvider = normalizeProviderId(provider);
     const inlineMatch = inlineModels.find(
@@ -77,6 +103,9 @@ export function resolveModel(
     }
     const providerCfg = providers[provider];
     if (providerCfg || modelId.startsWith("mock-")) {
+      const headers = providerCfg
+        ? buildEffectiveHeaders(providerCfg.headers, undefined, providerCfg.authHeader)
+        : undefined;
       const fallbackModel: Model<Api> = normalizeModelCompat({
         id: modelId,
         name: modelId,
@@ -88,6 +117,7 @@ export function resolveModel(
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: providerCfg?.models?.[0]?.contextWindow ?? DEFAULT_CONTEXT_TOKENS,
         maxTokens: providerCfg?.models?.[0]?.maxTokens ?? DEFAULT_CONTEXT_TOKENS,
+        ...(headers ? { headers } : {}),
       } as Model<Api>);
       return { model: fallbackModel, authStorage, modelRegistry };
     }
@@ -96,6 +126,19 @@ export function resolveModel(
       authStorage,
       modelRegistry,
     };
+  }
+  // Apply provider-level custom headers and authHeader: false to registry-resolved models.
+  // pi-coding-agent's parseModels only handles authHeader: true; the Anthropic SDK
+  // auto-adds both x-api-key and Authorization headers, so we must actively suppress
+  // the latter when authHeader is explicitly false.
+  const providerCfg = providers[provider];
+  const providerHeaders = buildEffectiveHeaders(
+    providerCfg?.headers,
+    undefined,
+    providerCfg?.authHeader,
+  );
+  if (providerHeaders) {
+    model.headers = { ...model.headers, ...providerHeaders };
   }
   return { model: normalizeModelCompat(model), authStorage, modelRegistry };
 }

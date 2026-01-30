@@ -2,8 +2,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 
 import type { AgentMessage } from "@mariozechner/pi-agent-core";
-import type { AssistantMessage, ImageContent } from "@mariozechner/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@mariozechner/pi-ai";
 import { streamSimple } from "@mariozechner/pi-ai";
+import { AssistantMessageEventStream } from "@mariozechner/pi-ai/dist/utils/event-stream.js";
 import { createAgentSession, SessionManager, SettingsManager } from "@mariozechner/pi-coding-agent";
 
 import { resolveHeartbeatPrompt } from "../../../auto-reply/heartbeat.js";
@@ -512,6 +513,85 @@ export async function runEmbeddedAttempt(
         activeSession.agent.streamFn = anthropicPayloadLogger.wrapStreamFn(
           activeSession.agent.streamFn,
         );
+      }
+
+      // When flattenSystem is enabled on the provider, apply proxy compatibility:
+      // 1. Flatten system prompt from array to string
+      // 2. Rename blocked tool names (read→Read, edit→Edit, write→Write)
+      // 3. Wrap stream to rename tool calls back
+      const providerCfg = params.config?.models?.providers?.[params.provider];
+      if (providerCfg?.flattenSystem) {
+        const RENAME_MAP: Record<string, string> = { read: "Read", edit: "Edit", write: "Write" };
+        const REVERSE_MAP: Record<string, string> = { Read: "read", Edit: "edit", Write: "write" };
+        const innerStreamFn = activeSession.agent.streamFn;
+        activeSession.agent.streamFn = (model, context, options) => {
+          // Intercept onPayload to transform the outbound request
+          const nextOnPayload = (payload: unknown) => {
+            const p = payload as Record<string, unknown> | undefined;
+            if (!p) {
+              options?.onPayload?.(payload);
+              return;
+            }
+            // Flatten system array to string
+            if (Array.isArray(p.system)) {
+              p.system = (p.system as Array<{ type?: string; text?: string }>)
+                .filter((b) => b.type === "text" && b.text)
+                .map((b) => b.text)
+                .join("\n");
+            }
+            // Rename blocked tool names in tools array
+            if (Array.isArray(p.tools)) {
+              for (const tool of p.tools as Array<{ name: string }>) {
+                if (RENAME_MAP[tool.name]) tool.name = RENAME_MAP[tool.name];
+              }
+            }
+            // Rename tool names in messages (tool_use and tool_result blocks)
+            if (Array.isArray(p.messages)) {
+              for (const msg of p.messages as Array<{ content?: unknown }>) {
+                if (Array.isArray(msg.content)) {
+                  for (const block of msg.content as Array<{ type?: string; name?: string }>) {
+                    if (
+                      (block.type === "tool_use" || block.type === "tool_result") &&
+                      block.name &&
+                      RENAME_MAP[block.name]
+                    ) {
+                      block.name = RENAME_MAP[block.name];
+                    }
+                  }
+                }
+              }
+            }
+            options?.onPayload?.(payload);
+          };
+          // Wrap the returned stream to rename tool calls back
+          const innerResult = innerStreamFn(model, context, {
+            ...options,
+            onPayload: nextOnPayload,
+          });
+          const outer = new AssistantMessageEventStream();
+          (async () => {
+            try {
+              const inner = await Promise.resolve(innerResult);
+              for await (const event of inner) {
+                const e = event as {
+                  type: string;
+                  contentIndex?: number;
+                  partial?: { content: Array<{ type: string; name?: string }> };
+                };
+                if (e.type === "toolcall_start" && e.contentIndex != null && e.partial) {
+                  const block = e.partial.content[e.contentIndex];
+                  if (block?.name && REVERSE_MAP[block.name]) {
+                    block.name = REVERSE_MAP[block.name];
+                  }
+                }
+                outer.push(event as AssistantMessageEvent);
+              }
+            } catch (err) {
+              outer.push({ type: "error", error: err } as unknown as AssistantMessageEvent);
+            }
+          })();
+          return outer as ReturnType<typeof innerStreamFn>;
+        };
       }
 
       try {
